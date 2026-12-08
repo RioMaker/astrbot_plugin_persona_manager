@@ -4,13 +4,15 @@ import asyncio
 import json
 import time
 from contextlib import ExitStack, asynccontextmanager
+from copy import copy, deepcopy
+from dataclasses import replace
+from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
 
 import httpx
 from astrbot.api.event import AstrMessageEvent
 from astrbot.api.message_components import Plain
 from astrbot.api.provider import ProviderRequest
-from astrbot.core.astr_main_agent import MainAgentBuildConfig, build_main_agent
 from astrbot.core.db.po import Conversation
 from astrbot.core.pipeline.context_utils import call_event_hook
 from astrbot.core.platform import astr_message_event
@@ -22,6 +24,21 @@ from astrbot.core.star.star_handler import EventType
 
 from . import simulation_bailian
 from .simulation import CONFIGURED, SEED_SOURCE, SimulationToolError
+
+try:
+    from astrbot.core.astr_agent_runtime.main_agent.builder import build_main_agent
+    from astrbot.core.astr_agent_runtime.main_agent.config import MainAgentBuildConfig
+except ModuleNotFoundError as exc:
+    if exc.name not in {
+        "astrbot.core.astr_agent_runtime",
+        "astrbot.core.astr_agent_runtime.main_agent",
+    }:
+        raise
+    from astrbot.core.astr_main_agent import MainAgentBuildConfig, build_main_agent
+
+    _NATIVE_RUNTIME = False
+else:
+    _NATIVE_RUNTIME = True
 
 
 class SimulatedGroupEvent(AstrMessageEvent):
@@ -123,6 +140,16 @@ async def _provider(context, plugin_config, job, provider_id, engine):
 
 
 def _agent_config(config, job, streaming):
+    if _NATIVE_RUNTIME:
+        build = replace(
+            MainAgentBuildConfig.from_config(deepcopy(config)),
+            call_request_hook=True,
+            streaming_response=streaming,
+            fallback_provider_ids=[],
+            add_cron_tools=False,
+            group_message_history_enabled=False,
+        )
+        return build, build.max_steps
     settings = config.get("provider_settings", {})
     # AstrBot 4.29 moved agent options from provider_settings to agent_runner.
     runner = config.get("agent_runner", {}).get("config", {})
@@ -174,6 +201,19 @@ async def _hook(event, kind, *args):
 async def _run_group_agent(context, event, job, messages, system, provider, streaming):
     config = context.get_config(umo=event.unified_msg_origin)
     plugins = config.get("plugin_set", ["*"])
+    disabled = config.get("disabled_plugins", [])
+    if _NATIVE_RUNTIME and disabled:
+        plugins = [
+            star.name
+            for star in context.get_all_stars()
+            if star.name and (
+                getattr(star, "reserved", False)
+                or (
+                    star.name not in disabled
+                    and ("*" in plugins or star.name in plugins)
+                )
+            )
+        ]
     event.plugins_name = None if plugins == ["*"] else list(plugins)
     if await _hook(event, EventType.OnWaitingLLMRequestEvent):
         return
@@ -192,29 +232,61 @@ async def _run_group_agent(context, event, job, messages, system, provider, stre
         + "当前在模拟群聊中回复一位普通群成员。",
     )
     event.set_extra("provider_request", req)
-    result = await build_main_agent(
-        event=event,
-        plugin_context=context,
-        config=build_config,
-        provider=provider,
-        req=req,
-        apply_reset=False,
-    )
-    if result is None:
-        raise SimulationToolError("AstrBot 未能构建本轮群聊请求")
-    # Exactly as in the native pipeline, let plugins filter tools and change
-    # prompts before the runner takes its snapshot of the request.
-    reset = result.reset_coro
-    try:
-        if await _hook(event, EventType.OnLLMRequestEvent, result.provider_request):
+    kwargs = dict(event=event, config=build_config, provider=provider, req=req)
+    if _NATIVE_RUNTIME:
+        # The native SDK run_turn writes history even without send_to_user, and
+        # picks the live provider. Use the real builder with an in-memory fake
+        # conversation for persona/tools but no native conversation event writer.
+        isolated = copy(context)
+        isolated.conversation_manager = SimpleNamespace()
+
+        async def resolve_virtual_persona(*, umo, platform_name):
+            if umo != event.unified_msg_origin:
+                raise SimulationToolError("模拟对话不能切换到真实会话")
+            persona = context.persona_manager.get_persona_v3_by_id(job.persona)
+            return job.persona, persona, False
+
+        isolated.persona_manager = SimpleNamespace(
+            resolve_selected_persona=resolve_virtual_persona
+        )
+        result = await build_main_agent(plugin_context=isolated, **kwargs)
+        if result is None and event.replies:
             return
-        await reset
-    finally:
-        reset.close()
+    else:
+        result = await build_main_agent(
+            plugin_context=context, apply_reset=False, **kwargs
+        )
+        if result is not None:
+            # On the legacy host, filter tools and modify prompts before reset.
+            reset = result.reset_coro
+            try:
+                if await _hook(event, EventType.OnLLMRequestEvent, result.provider_request):
+                    return
+                await reset
+            finally:
+                reset.close()
+    if result is None:
+        if event.is_stopped() and (response := event.get_result()):
+            await event.send(response)
+            if event.replies:
+                return
+        raise SimulationToolError("AstrBot 未能构建本轮群聊请求")
 
     runner = result.agent_runner
+    if _NATIVE_RUNTIME:
+        # Do not let the synthetic turn spawn unattended background tools.
+        runner.run_context.context.send_to_user = False
     job.progress("模型正在回复")
     async for response in runner.step_until_done(max_steps):
+        if _NATIVE_RUNTIME:
+            if response.type == "tool.started":
+                job.tool_calls.append(response.name)
+                job.progress(f"正在调用 {response.name}")
+            elif response.type == "tool.finished":
+                job.progress("工具已返回，模型正在继续回复")
+            elif response.type == "text.delta":
+                _record_delta(job, response.text)
+            continue
         chain = response.data["chain"]
         if response.type == "tool_call":
             data = getattr(chain.chain[0], "data", {}) if chain.chain else {}
@@ -226,10 +298,7 @@ async def _run_group_agent(context, event, job, messages, system, provider, stre
                 await event.send(chain)
             job.progress("工具已返回，模型正在继续回复")
         elif response.type == "streaming_delta" and chain.type != "reasoning":
-            chunk = chain.get_plain_text()
-            job.answer += chunk
-            if chunk.strip() and job.first_text_at is None:
-                job.first_text_at = time.monotonic()
+            _record_delta(job, chain.get_plain_text())
     final = runner.get_final_llm_resp()
     if final is None and event.replies:
         return
@@ -240,6 +309,12 @@ async def _run_group_agent(context, event, job, messages, system, provider, stre
     answer = (final.completion_text or "").strip()
     if answer and (not event.replies or event.replies[-1] != answer):
         event.replies.append(answer)
+
+
+def _record_delta(job, chunk):
+    job.answer += chunk
+    if chunk.strip() and job.first_text_at is None:
+        job.first_text_at = time.monotonic()
 
 
 async def group_reply(

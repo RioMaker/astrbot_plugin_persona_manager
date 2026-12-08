@@ -15,8 +15,6 @@ from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star
 from astrbot.core.agent.message import TextPart
 from astrbot.core.message.message_event_result import ResultContentType
-from astrbot.core.star.session_llm_manager import SessionServiceManager
-from astrbot.core.star.session_plugin_manager import SessionPluginManager
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
 from . import simulation_bailian
@@ -47,7 +45,7 @@ except ModuleNotFoundError as exc:
     from .legacy_web import error_response, json_response, request
 
 PLUGIN_NAME = "astrbot_plugin_persona_manager"
-PLUGIN_VERSION = "2.11.1"
+PLUGIN_VERSION = "2.11.2"
 GATE_NAME = "astrbot_plugin_access_gate"
 PENDING_KEY = PLUGIN_NAME + ":interaction"
 SENT_KEY = PLUGIN_NAME + ":sent"
@@ -302,11 +300,65 @@ class PersonaManagerPlugin(Star):
             for star in self.context.get_all_stars()
         )
 
+    async def _session_allows(self, umo, group_id, names, cfg=None) -> bool:
+        """Apply effective session permissions; malformed state never opens capture."""
+        try:
+            cfg = cfg if cfg is not None else self.context.get_config(umo=umo)
+            plugins = cfg.get("plugin_set", ["*"])
+            services = cfg.get("provider_settings", {})
+            platform = cfg.get("platform_settings", {})
+            disabled = cfg.get("disabled_plugins", [])
+            blacklist = platform.get("id_blacklist", [])
+            if not all(
+                isinstance(values, list) and all(isinstance(value, str) for value in values)
+                for values in (plugins, disabled)
+            ):
+                return False
+            if not isinstance(blacklist, list):
+                return False
+            if services.get("enable", True) is not True:
+                return False
+            if plugins != ["*"] and not all(name in plugins for name in names):
+                return False
+            if any(name in disabled for name in names):
+                return False
+            excluded = {str(item).strip() for item in blacklist}
+            if umo in excluded or (group_id and str(group_id).strip() in excluded):
+                return False
+            try:
+                from astrbot.core.star.session_llm_manager import SessionServiceManager
+                from astrbot.core.star.session_plugin_manager import (
+                    SessionPluginManager,
+                )
+            except ModuleNotFoundError as exc:
+                if exc.name not in {
+                    "astrbot.core.star.session_llm_manager",
+                    "astrbot.core.star.session_plugin_manager",
+                }:
+                    raise
+                # Introduced with session overrides in AstrBot 4.30.
+                # An unknown or incomplete configuration is not authorization.
+                return (
+                    "plugin_set" in cfg
+                    and "disabled_plugins" in cfg
+                    and "id_blacklist" in platform
+                    and "enable" in services
+                )
+            for name in names:
+                if not await SessionPluginManager.is_plugin_enabled_for_session(umo, name):
+                    return False
+            return (
+                await SessionServiceManager.is_session_enabled(umo)
+                and await SessionServiceManager.is_llm_enabled_for_session(umo)
+            )
+        except Exception:
+            return False
+
     async def _gate_allowed(self, event) -> bool:
         if not self._gate_loaded(event):
             return False
-        return await SessionPluginManager.is_plugin_enabled_for_session(
-            event.unified_msg_origin, GATE_NAME
+        return await self._session_allows(
+            event.unified_msg_origin, event.get_group_id(), (GATE_NAME, PLUGIN_NAME)
         )
 
     def _uses_native_wake(self, event) -> bool:
@@ -349,20 +401,13 @@ class PersonaManagerPlugin(Star):
             or not self._gate_loaded()
         ):
             return False
-        cfg = self.context.get_config(umo=umo)
-        plugins = cfg.get("plugin_set", ["*"])
-        if plugins != ["*"] and (
-            GATE_NAME not in plugins or PLUGIN_NAME not in plugins
+        try:
+            cfg = self.context.get_config(umo=umo)
+        except Exception:
+            return False
+        if not await self._session_allows(
+            umo, source.get("group_id"), (GATE_NAME, PLUGIN_NAME), cfg
         ):
-            return False
-        for name in (GATE_NAME, PLUGIN_NAME):
-            if not await SessionPluginManager.is_plugin_enabled_for_session(umo, name):
-                return False
-        if not cfg.get("provider_settings", {}).get("enable", True):
-            return False
-        if not await SessionServiceManager.is_session_enabled(umo):
-            return False
-        if not await SessionServiceManager.is_llm_enabled_for_session(umo):
             return False
         gate = next(
             star.star_cls
