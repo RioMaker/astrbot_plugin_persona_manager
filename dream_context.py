@@ -24,13 +24,18 @@ class DreamContext:
         return "dream_context_applied:" + digest
 
     @staticmethod
-    def clear_loaded_history(req, conversation):
+    def _loaded_history(conversation):
         history = getattr(conversation, "history", None)
         if isinstance(history, str):
             try:
                 history = json.loads(history)
             except ValueError:
                 history = None
+        return history
+
+    @staticmethod
+    def clear_loaded_history(req, conversation):
+        history = DreamContext._loaded_history(conversation)
         contexts = req.contexts
         if isinstance(history, list) and isinstance(contexts, list):
             for index in range(len(contexts) - len(history) + 1):
@@ -67,6 +72,7 @@ class DreamContext:
             return
         # Clear the loaded request as well as storage: the core already read its
         # history before this hook. Never acknowledge a failed storage update.
+        old_history = self._loaded_history(conversation)
         self.clear_loaded_history(req, conversation)
         parts = req.extra_user_content_parts
         parts[:] = [
@@ -74,8 +80,21 @@ class DreamContext:
             for part in parts
             if not getattr(part, "text", "").startswith(GROUP_HISTORY_PREFIX)
         ]
+        manager = self.runtime.context.conversation_manager
+        if callable(getattr(manager, "create_event_writer", None)) and getattr(
+            conversation, "revision", None
+        ) is not None:
+            # 4.30 builds a revision-bound writer *before* this hook. Its
+            # context observer commits req.contexts before the model call.
+            # Updating by CID here would invalidate that writer. Acknowledge
+            # only after the replacement appears in committed history.
+            if old_history == []:
+                await self.runtime.db("set_meta", applied_key, generation)
+            else:
+                state["reset_pending"] = (cid, applied_key, old_history)
+            return
         try:
-            await self.runtime.context.conversation_manager.update_conversation(
+            await manager.update_conversation(
                 event.unified_msg_origin, cid, history=[]
             )
         except Exception:
@@ -90,6 +109,21 @@ class DreamContext:
             return
         generation = await self.generation(state["persona_id"])
         if state["generation"] == generation:
+            if pending := state.get("reset_pending"):
+                cid, applied_key, old_history = pending
+                persisted = await self.runtime.context.conversation_manager.get_conversation(
+                    event.unified_msg_origin, cid
+                )
+                history = self._loaded_history(persisted)
+                if isinstance(history, list) and history != old_history and not (
+                    isinstance(old_history, list)
+                    and any(
+                        history[index : index + len(old_history)] == old_history
+                        for index in range(len(history) - len(old_history) + 1)
+                    )
+                ):
+                    await self.runtime.db("set_meta", applied_key, generation)
+                    state.pop("reset_pending", None)
             return
         req = state["request"]
         # AstrBot skips saving a request without a bound conversation. This also

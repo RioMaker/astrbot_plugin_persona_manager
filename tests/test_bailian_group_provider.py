@@ -47,7 +47,17 @@ def test_native_runner_resolves_only_the_selected_events(tmp_path, monkeypatch):
     pytest.importorskip("astrbot", reason="需安装 AstrBot 才能运行真实提供商集成测试")
     import httpx
     from astrbot.api.star import Context
-    from astrbot.core.astr_main_agent import _select_provider
+    try:
+        from astrbot.core.astr_agent_runtime.main_agent.providers import (
+            select_chat_provider as _select_provider,
+        )
+    except ModuleNotFoundError as exc:
+        if exc.name not in {
+            "astrbot.core.astr_agent_runtime",
+            "astrbot.core.astr_agent_runtime.main_agent",
+        }:
+            raise
+        from astrbot.core.astr_main_agent import _select_provider
     from astrbot.core.provider.sources.openai_source import ProviderOpenAIOfficial
     from astrbot_plugin_persona_manager.main import PersonaManagerPlugin
 

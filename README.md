@@ -1,4 +1,4 @@
-# 可可子人格管理 2.11.1
+# 可可子人格管理 2.11.2
 
 <p align="center"><img src="logo.png" width="160" height="160" alt="可可子 AI 伙伴 Logo：浅绿双马尾、彩虹皇冠和蓝色耳机，挥手打招呼"></p>
 

@@ -15,8 +15,8 @@ def test_native_group_agent_calls_tool_and_reads_result(tmp_path, monkeypatch, b
     pytest.importorskip("astrbot", reason="需安装 AstrBot 才能运行真实 Agent 集成测试")
     import httpx
     from astrbot.api.star import Context
-    from astrbot.core import astr_main_agent
     from astrbot.core.agent.tool import FunctionTool
+    from astrbot.core.conversation_mgr import ConversationManager
     from astrbot_plugin_persona_manager import simulation_agent as agent
 
     for name in ("chosen-skill", "excluded-skill"):
@@ -65,18 +65,36 @@ def test_native_group_agent_calls_tool_and_reads_result(tmp_path, monkeypatch, b
     context.get_config = lambda **kwargs: config
     context.subagent_orchestrator = None
     context.persona_manager = SimpleNamespace(
+        get_persona_v3_by_id=lambda name: persona if name == persona["name"] else None,
         resolve_selected_persona=AsyncMock(
             return_value=("测试人格", persona, None, False)
         )
     )
     context.get_llm_tool_manager = lambda: SimpleNamespace(
-        get_func=tools.get, get_builtin_tool=lambda cls: cls()
+        get_func=tools.get, get_builtin_tool=lambda cls: cls(),
+        get_registered_tools=lambda: list(tools.values())
     )
+    original_manager = object.__new__(ConversationManager)
+    original_manager.create_event_writer = AsyncMock(
+        side_effect=AssertionError("virtual chat must not open a native journal")
+    )
+    context.conversation_manager = original_manager
+    if agent._NATIVE_RUNTIME:
+        from astrbot.core.astr_agent_runtime.main_agent import builder, knowledge_base
+
+        hook_owner = builder
+        kb_owner = knowledge_base
+    else:
+        from astrbot.core import astr_main_agent
+
+        hook_owner = agent
+        kb_owner = astr_main_agent
     monkeypatch.setattr(
-        astr_main_agent, "retrieve_knowledge_base", AsyncMock(return_value=None)
+        kb_owner, "retrieve_knowledge_base", AsyncMock(return_value=None)
     )
 
-    async def hook(event, kind, *args):
+    async def hook(event, kind, *args, **kwargs):
+        assert kwargs.get("context_observer") is None
         assert event.is_at_or_wake_command and not event.is_admin()
         assert event.get_group_id().startswith("sim-") and not event.is_private_chat()
         assert event.plugins_name == ["test-tools"]
@@ -88,6 +106,8 @@ def test_native_group_agent_calls_tool_and_reads_result(tmp_path, monkeypatch, b
         return False
 
     monkeypatch.setattr(agent, "call_event_hook", hook)
+    if hook_owner is not agent:
+        monkeypatch.setattr(hook_owner, "call_event_hook", hook)
     requests = []
 
     def completion(request):
@@ -223,6 +243,8 @@ def test_native_group_agent_calls_tool_and_reads_result(tmp_path, monkeypatch, b
             await configured.terminate()
 
     asyncio.run(run())
+    assert context.conversation_manager is original_manager
+    original_manager.create_event_writer.assert_not_awaited()
     assert len(requests) == 2 and len(events) == 1
     assert job.tool_calls == (
         ["lookup", "astrbot_file_read_tool"] if backend == "configured" else ["lookup"]
